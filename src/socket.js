@@ -53,6 +53,7 @@ export function crearSocket(servidorHttp) {
     path: RUTA_SOCKET,
     transports: ["websocket"],
     serveClient: false,
+    destroyUpgrade: false,
     adapter: createAdapter(redisPub, redisSub),
   });
 

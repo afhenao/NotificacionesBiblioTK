@@ -7,6 +7,7 @@ import { origenesPermitidos } from "./config/origenes.js";
 import { conectarRedis } from "./config/redis.js";
 import { crearRouter } from "./router/routerBiblioTK.js";
 import { crearSocket } from "./socket.js";
+import { crearCanalInterno } from "./interno.js";
 
 const app = express();
 const servidor = createServer(app);
@@ -36,7 +37,8 @@ async function iniciarServidor() {
     await conectarRedis();
 
     const io = crearSocket(servidor);
-    app.use("/NotificacionesBiblioTK", crearRouter(io));
+    const canalInterno = crearCanalInterno(servidor, io);
+    app.use("/NotificacionesBiblioTK", crearRouter());
     app.use(manejarErrores);
 
     servidor.listen(puerto, () => {
@@ -44,9 +46,12 @@ async function iniciarServidor() {
     });
 
     // Kubernetes manda SIGTERM antes de reemplazar un pod: se cierran los sockets con orden
-    process.on("SIGTERM", () => {
+    function cerrarServidor() {
+      canalInterno.cerrar();
       io.close(() => process.exit(0));
-    });
+    }
+    process.on("SIGTERM", cerrarServidor);
+    process.on("SIGINT", cerrarServidor);
   } catch {
     process.exitCode = 1;
   }

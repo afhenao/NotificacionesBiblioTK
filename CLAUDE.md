@@ -5,7 +5,7 @@ Parte del sistema BiblioTK (ver `../CLAUDE.md`). Recibe los eventos que publican
 - **Puerto:** 3006 (`PORT` en `.env`). Prefijo `/NotificacionesBiblioTK`; el socket va en `/NotificacionesBiblioTK/socket.io`.
 - **Arranque:** `npm run dev` (`node --watch src/app.js`). Necesita la BD (para validar la cookie contra `sesiones`) y **Redis**: `docker compose -f ../InfraBiblioTK/docker-compose.yml up -d redis`. Mientras Redis no responde, el servicio espera reintentando.
 - **Docker:** `Dockerfile` (node:24-alpine, solo dependencias de producción, usuario `node`, sin `.env`: la configuración llega por variables de entorno); en Docker/Kubernetes hay que dar `MOVIL_URL` (el contenedor no ve la IP del computador). Se orquesta desde `../InfraBiblioTK` (Compose y Kubernetes).
-- **Dependencias clave:** express 5, socket.io 4, @socket.io/redis-adapter, redis (node-redis), mysql2, cookie 2 (`parseCookie`), qrcode, cors, dotenv. Versiones fijas, sin `^`.
+- **Dependencias clave:** express 5, socket.io 4, ws 8 (canal interno), @socket.io/redis-adapter, redis (node-redis), mysql2, cookie 2 (`parseCookie`), qrcode, cors, dotenv. Versiones fijas, sin `^`.
 - **Variables (`.env`, ver `.env.example`):** `PORT=3006`, `DB_*` (las mismas de los demás backends), `REDIS_URL` (por defecto `redis://localhost:6379`), `ALLOWED_ORIGIN_*` (si no hay, 5172–5175), y opcionales `NOTIFICACIONES_CLAVE`, `MOVIL_URL_ARCHIVO`, `MOVIL_URL`, `MOVIL_PUERTO` (5177) y `ZONA_HORARIA` (`America/Bogota`).
 
 ## Estructura
@@ -14,8 +14,9 @@ Parte del sistema BiblioTK (ver `../CLAUDE.md`). Recibe los eventos que publican
 - `src/config/db.js`, `src/config/redis.js` (un cliente para el historial y los dos del adaptador), `src/config/origenes.js`
 - `src/eventos.js` — **el contrato**: catálogo de tipos de evento, audiencias y textos (`armarEntregas`)
 - `src/socket.js` — autenticación de la conexión, salas, historial al conectarse, `publicar` y `cerrarSesion`
+- `src/interno.js` — WebSocket nativo entre backends, autenticación, validación de mensajes y latido
 - `src/utils/sesiones.js` (misma búsqueda que `verificarSesion`), `historial.js` (Redis), `movil.js` (URL y QR del celular)
-- `src/middlewares/soloInterno.js` — protege las rutas `/interno`
+- `src/middlewares/soloInterno.js` — valida la clave del canal interno (o dirección local sin clave); rechaza conexiones de navegador
 - `src/router/routerBiblioTK.js`
 
 ## Conexiones y salas
@@ -31,7 +32,7 @@ Parte del sistema BiblioTK (ver `../CLAUDE.md`). Recibe los eventos que publican
 
 ## Eventos (contrato con los demás backends)
 
-Los backends llaman a `POST /interno/eventos` con `{ tipo, datos }` **después del commit**, sin esperar respuesta (`src/utils/notificar.js` en cada uno). Un mismo evento llega a cada sala con su propio texto y el mismo `id`; el canal demo nunca lleva nombres, correos ni cédulas.
+Los seis backends mantienen un **WebSocket nativo** en `/NotificacionesBiblioTK/interno/ws`. Primero envían `{ accion: "autenticar", clave }` y esperan `{ accion: "autenticado" }`; después envían `{ accion: "evento", tipo, datos }` **después del commit**, sin bloquear la respuesta de negocio (`src/utils/notificar.js` en cada emisor). InicioSesion envía `{ accion: "cierreSesion", tokenHash }`. El receptor confirma con `{ accion: "recibido", id? }` o rechaza con `{ accion: "error", message }`. `NOTIFICACIONES_URL` sigue siendo la URL HTTP base: el cliente la convierte a `ws:`/`wss:`. Hay reconexión y una cola en memoria de hasta 100 mensajes durante 10 segundos; no hay durabilidad ni reenvío de mensajes ya intentados, ni RabbitMQ. Un mismo evento llega a cada sala con su propio texto y el mismo `id`; el canal demo nunca lleva nombres, correos ni cédulas.
 
 | Tipo | Lo emite | superadmin | admin | dueño | Celular (demo) |
 |---|---|---|---|---|---|
@@ -54,12 +55,11 @@ Si una cuenta está en dos salas del mismo evento (un superadmin que edita su pr
 | Método | Ruta | Quién | Respuesta |
 |---|---|---|---|
 | GET | `/health` | pública | `{ message }` |
-| POST | `/interno/eventos` | backends | `{ tipo, datos }` → 202 `{ id }`; tipo desconocido → 400 |
-| POST | `/interno/sesiones/cierre` | InicioSesion | `{ tokenHash }` (SHA-256 de la cookie) → 204; corta los sockets de esa sesión |
+| WS | `/interno/ws` | seis backends autenticados | acciones `evento` y `cierreSesion`; sustituye las dos rutas POST internas |
 | GET | `/movil` | landing | `{ url }` de la app del celular |
 | GET | `/movil/qr.svg` | landing | QR de esa URL (SVG) |
 
-**`/interno`:** con `NOTIFICACIONES_CLAVE` exige esa clave en `x-clave-interna` (Docker/Kubernetes); sin ella, solo acepta llamadas desde la misma máquina (desarrollo local). Además, el gateway no publica `/interno`.
+**`/interno/ws`:** con `NOTIFICACIONES_CLAVE` exige esa clave en el primer mensaje (Docker/Kubernetes); sin ella, solo acepta conexiones desde la misma máquina (desarrollo local). No acepta cabecera `Origin`, tiene 5 segundos para autenticarse y admite mensajes de hasta 64 KiB. El gateway no publica `/interno`.
 
 **URL del celular** (se calcula en cada petición): el contenido de `MOVIL_URL_ARCHIVO` si existe y no está vacío (Compose monta ahí `InfraBiblioTK/movil/url.txt`, que `ip-celular.ps1` reescribe al cambiar la red); si no, `MOVIL_URL`; si no, `http://<IP de la red local>:5177/` (prefiere el Wi-Fi y se salta adaptadores virtuales y la red 192.168.56.x de VirtualBox). Dentro de un contenedor no se ve la IP del computador: ahí hay que fijar `MOVIL_URL`.
 
